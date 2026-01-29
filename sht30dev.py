@@ -1,13 +1,23 @@
-import sensirion_i2c_sht3x
-from sensirion_i2c_sht3x import Sht3xTemperature, Sht3xHumidity
-import smbus2
+from smbus2 import SMBus
+import time
 
-# Initialize I2C bus (bus 1 is standard on Raspberry Pi)
-I2C_BUS = smbus2.SMBus(1)
+# SHT30 I2C address (0x44 or 0x45)
+ADDR = 0x44
+CMD_HIGHREP = [0x2C, 0x06]  # high repeatability measure
 
-# Initialize the driver
-sensor = sensirion_i2c_sht3x.Sht3xI2cDevice(I2C_BUS)
+with SMBus(1) as bus:
+    # trigger measurement
+    bus.write_i2c_block_data(ADDR, CMD_HIGHREP[0], [CMD_HIGHREP[1]])
+    time.sleep(0.015)  # wait 15 ms
 
-# Measure and print data
-temperature, humidity = sensor.measure_high_precision()
-print(f"Temperature: {temperature.degrees_celsius:.2f} °C, Humidity: {humidity.percent:.2f} %RH")
+    # read 6 bytes: temp MSB, temp LSB, temp CRC, hum MSB, hum LSB, hum CRC
+    data = bus.read_i2c_block_data(ADDR, 0, 6)
+
+# parse raw
+temp_raw = data[0] << 8 | data[1]
+hum_raw = data[3] << 8 | data[4]
+
+temp_c = -45 + (175 * (temp_raw / 65535))
+hum = 100 * (hum_raw / 65535)
+
+print(f"{temp_c:.2f} °C, {hum:.2f} %RH")
