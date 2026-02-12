@@ -1,15 +1,34 @@
-from gpiozero import Button
-from signal import pause
+import RPi.GPIO as GPIO
+import time
 
-tipping_bucket = Button(6, pull_up=True, bounce_time=0.01)
+PIN = 6
+TIP_MM = 0.254
 
-tip_count = 0
+GPIO.setmode(GPIO.BCM)
+GPIO.setup(PIN, GPIO.IN)   # external pull-up only
 
-def tip():
-    global tip_count
-    tip_count += 1
-    print("tip ", wind_count)
+tips = 0
+last_state = GPIO.input(PIN)
+last_tip_time = 0
 
-tipping_bucket.when_pressed = tip
+DEBOUNCE = 0.2
+POLL = 0.005
 
-pause()
+print("Polling for tips...")
+
+try:
+    while True:
+        state = GPIO.input(PIN)
+        now = time.time()
+
+        if last_state == 1 and state == 0:
+            if now - last_tip_time > DEBOUNCE:
+                tips += 1
+                print(f"Tip #{tips}  Rain = {tips * TIP_MM:.3f} mm")
+                last_tip_time = now
+
+        last_state = state
+        time.sleep(POLL)
+
+except KeyboardInterrupt:
+    GPIO.cleanup()
