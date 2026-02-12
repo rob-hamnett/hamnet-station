@@ -9,7 +9,7 @@ ads = ADS1115(i2c)
 
 ads.gain = 1   # ±4.096V for 0–3.3V sensor
 
-chan = AnalogIn(ads, 2)  # channel A2
+chan = AnalogIn(ads, 1)  # channel A2
 
 while True:
     print(chan.voltage)
