@@ -1,34 +1,54 @@
-import RPi.GPIO as GPIO
+import pigpio
 import time
 
-PIN = 6
-TIP_MM = 0.254
+# -----------------------
+# Config
+# -----------------------
+PIN = 6               # BCM pin for tipping bucket
+TIP_MM = 0.254        # Rain per tip in mm
+DEBOUNCE_SEC = 0.2    # 200 ms debounce
 
-GPIO.setmode(GPIO.BCM)
-GPIO.setup(PIN, GPIO.IN)   # external pull-up only
-
+# -----------------------
+# State
+# -----------------------
 tips = 0
-last_state = GPIO.input(PIN)
 last_tip_time = 0
 
-DEBOUNCE = 0.2
-POLL = 0.005
+# -----------------------
+# Pigpio setup
+# -----------------------
+pi = pigpio.pi()
+if not pi.connected:
+    raise RuntimeError("Pigpio daemon not running! Run: sudo pigpiod")
 
-print("Polling for tips...")
+pi.set_mode(PIN, pigpio.INPUT)
+pi.set_pull_up_down(PIN, pigpio.PUD_UP)
 
+# -----------------------
+# Callback for falling edges
+# -----------------------
+def tip_callback(gpio, level, tick):
+    global tips, last_tip_time
+    if level == 0:  # falling edge (tip)
+        now = time.time()
+        if now - last_tip_time > DEBOUNCE_SEC:
+            tips += 1
+            print(f"Tip #{tips}  Rain = {tips * TIP_MM:.3f} mm")
+            last_tip_time = now
+
+cb = pi.callback(PIN, pigpio.FALLING_EDGE, tip_callback)
+
+# -----------------------
+# Keep script running
+# -----------------------
+print("Waiting for rain tips... Ctrl+C to stop")
 try:
     while True:
-        state = GPIO.input(PIN)
-        now = time.time()
-
-        if last_state == 1 and state == 0:
-            if now - last_tip_time > DEBOUNCE:
-                tips += 1
-                print(f"Tip #{tips}  Rain = {tips * TIP_MM:.3f} mm")
-                last_tip_time = now
-
-        last_state = state
-        time.sleep(POLL)
+        time.sleep(1)  # just sleep, pigpio handles interrupts
 
 except KeyboardInterrupt:
-    GPIO.cleanup()
+    pass
+
+finally:
+    cb.cancel()
+    pi.stop()
