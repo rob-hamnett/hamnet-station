@@ -5,9 +5,3 @@ scrape_configs:
   - job_name: weather
     static_configs:
       - targets: ["localhost:8000"]
-
-remote_write:
-  - url: http://192.168.1.12:9090/api/v1/write
-    queue_config:
-      max_samples_per_send: 5000
-      capacity: 200000
