@@ -6,7 +6,9 @@ VENV=$APPDIR/.venv
 
 echo "=== Installing system packages ==="
 sudo apt update
-sudo apt install -y python3 python3-venv python3-pip curl wget sqlite3
+sudo apt install -y python3 python3-venv python3-pip sqlite3 pigpio
+sudo systemctl enable pigpiod
+sudo systemctl start pigpiod
 
 echo "=== Creating venv ==="
 python3 -m venv $VENV
@@ -17,8 +19,8 @@ $VENV/bin/pip install \
     smbus2 \
     spidev \
     prometheus_client \
-    adafruit-circuitpython-bme280 \
-    sps30
+    pigpio \
+    sensirion-i2c-sps30
 
 echo "=== Installing vmagent ==="
 cd /tmp
@@ -63,17 +65,19 @@ EOF
 
 sudo tee /etc/systemd/system/vmagent.service >/dev/null <<EOF
 [Unit]
-Description=vmagent
+Description=VictoriaMetrics Agent
 After=network.target
 
 [Service]
 User=pi
-ExecStart=/usr/local/bin/vmagent -promscrape.config=$APPDIR/vmagent.yml
-Restart=always
+WorkingDirectory=/home/pi/hamnet
+ExecStart=/usr/local/bin/vmagent \
+  -promscrape.config=$APPDIR/vmagent.yml \
+  -remoteWrite.url=http://192.168.1.12:9090/api/v1/write
+Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target
-EOF
 
 
 echo "=== Enable services ==="
