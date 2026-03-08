@@ -73,7 +73,7 @@ User=pi
 WorkingDirectory=/home/pi/hamnet
 ExecStart=/usr/local/bin/vmagent \
   -promscrape.config=$APPDIR/vmagent.yml \
-  -remoteWrite.url=http://victoriametrics:8428/api/v1/write
+  -remoteWrite.url=http://192.168.1.5:8428/api/v1/write
 Restart=on-failure
 
 [Install]
