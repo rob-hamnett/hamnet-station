@@ -80,7 +80,8 @@ Restart=on-failure
 WantedBy=multi-user.target
 
 
-echo "=== Enable services ==="
+echo "=== Enable services and NTP ==="
+sudo timedatectl set-ntp true
 sudo systemctl daemon-reload
 sudo systemctl enable weather_station weather_exporter vmagent
 
