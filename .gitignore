@@ -2,3 +2,5 @@
 weather.db
 /vmagent-remotewrite-data
 weather_errors.csv
+weather.db-wal
+weather.db-shm
