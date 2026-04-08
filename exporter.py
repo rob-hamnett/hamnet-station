@@ -12,7 +12,7 @@ from prometheus_client import start_http_server, Gauge, Counter
 # -----------------------------
 # Configuration (adjust to your paths & hardware)
 # -----------------------------
-DB_FILE = "/var/data/weather.db"  # SQLite DB path
+DB_FILE = "/var/data/weather.db-wal"  # SQLite DB path
 PORT = 9090
 POLL_INTERVAL = 5.0  # seconds between DB polling
 STALE_THRESHOLD = 60  # seconds before a sensor is marked stale
