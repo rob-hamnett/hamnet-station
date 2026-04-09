@@ -2,88 +2,96 @@
 from prometheus_client import start_http_server, Gauge, Counter
 import sqlite3
 import time
-import os
 import traceback
+import math
 
-DB_FILE = os.path.join(os.path.dirname(__file__), "weather.db")
-PORT = 8000
+DB_FILE      = "weather.db"
+PORT         = 8000
 POLL_INTERVAL = 5
 
-# =========================================================
-# Prometheus Metrics (MATCH ORIGINAL NAMES)
-# =========================================================
-
-temp_c       = Gauge("temp_c", "Temperature Celsius", ["sensor"])
-humidity     = Gauge("humidity_percent", "Humidity %", ["sensor"])
-pressure     = Gauge("pressure_hpa", "Pressure hPa", ["sensor"])
-
-sht_temp_c   = Gauge("sht_temp_c", "SHT30 Temperature", ["sensor"])
-sht_hum      = Gauge("sht_humidity_percent", "SHT30 Humidity", ["sensor"])
-
-voltage      = Gauge("voltage_v", "ALS MPM2F Voltage", ["sensor"])
-
-wind_speed   = Gauge("wind_kmh", "Wind speed km/h", ["sensor"])
-wind_gust    = Gauge("wind_gust_kmh", "Wind gust km/h", ["sensor"])
-wind_dir     = Gauge("wind_dir_deg", "Wind direction", ["sensor"])
-
-rain_total   = Counter("rain_mm_total", "Total rainfall mm")
-rain_interval = Gauge("rain_mm_interval", "Rain per interval mm")
-
-pm1          = Gauge("pm1_ug_m3", "PM1", ["sensor"])
-pm25         = Gauge("pm2_5_ug_m3", "PM2.5", ["sensor"])
-pm4          = Gauge("pm4_ug_m3", "PM4", ["sensor"])
-pm10         = Gauge("pm10_ug_m3", "PM10", ["sensor"])
-
-nc05         = Gauge("nc0_5", "Particle count 0.5", ["sensor"])
-nc1          = Gauge("nc1", "Particle count 1", ["sensor"])
-nc25         = Gauge("nc2_5", "Particle count 2.5", ["sensor"])
-nc4          = Gauge("nc4", "Particle count 4", ["sensor"])
-nc10         = Gauge("nc10", "Particle count 10", ["sensor"])
-
-particle_size = Gauge("particle_size_um", "Particle size", ["sensor"])
-
-sensor_up    = Gauge("sensor_up", "Sensor status", ["sensor"])
-
-exporter_up   = Gauge("exporter_up", "Exporter status")
-exporter_scrapes = Counter("exporter_scrapes_total", "Scrapes")
-exporter_errors  = Counter("exporter_errors_total", "Errors")
+LABELS = ["sensor", "mfg", "addr", "location"]
 
 # =========================================================
-# DB HELPERS
+# Sensor metrics (UNCHANGED)
 # =========================================================
+temp_c        = Gauge("temp_c", "Temperature Celsius", LABELS)
+humidity      = Gauge("humidity_percent", "Relative humidity %", LABELS)
+pressure      = Gauge("pressure_hpa", "Pressure hPa", LABELS)
+voltage       = Gauge("voltage_v", "Analog voltage", LABELS)
 
+wind_speed    = Gauge("wind_kmh", "Wind speed km/h", LABELS)
+wind_gust     = Gauge("wind_gust_kmh", "Wind gust km/h", LABELS)
+wind_dir      = Gauge("wind_dir_deg", "Wind direction degrees", LABELS)
+
+rain_tip      = Counter("rain_tips_total", "Rain gauge tips", LABELS)
+
+pm            = Gauge("pm_ug_m3", "Mass concentration µg/m³", LABELS + ["size"])
+nc            = Gauge("nc_count", "Number concentration", LABELS + ["size"])
+particle_size = Gauge("particle_size_um", "Typical particle size µm", LABELS)
+
+sensor_up     = Gauge("sensor_up", "Sensor health (1=ok, 0=down)", LABELS)
+
+# =========================================================
+# Exporter metrics
+# =========================================================
+exporter_up          = Gauge("exporter_up", "Exporter health")
+exporter_last_scrape = Gauge("exporter_last_scrape_seconds", "Scrape duration")
+exporter_scrapes     = Counter("exporter_scrapes_total", "Total scrapes")
+exporter_errors      = Counter("exporter_errors_total", "Errors")
+exporter_db_time     = Gauge("exporter_db_read_seconds", "DB read time")
+
+# =========================================================
+# Static labels
+# =========================================================
+SENSOR_LABELS = {
+    "bme280":        ("bme280", "waveshare", "x77", "enclosure"),
+    "sht30":         ("sht30", "sensirion", "x44", "ambient"),
+    "alsmpm2f":      ("alsmpm2f", "als", "a1", "enclosure"),
+    "anemometer":    ("anemometer", "argent", "5", "boom"),
+    "windvane":      ("windvane", "argent", "a2", "boom"),
+    "sps30":         ("sps30", "sensirion", "x69", "sensor-housing"),
+    "tippingbucket": ("tippingbucket", "argent", "6", "boom"),
+}
+
+SPS30_PM_SIZES = ("1.0", "2.5", "4.0", "10")
+SPS30_NC_SIZES = ("0.5", "1", "2.5", "4", "10")
+
+STALE_THRESHOLD = 2 * POLL_INTERVAL
+
+# =========================================================
+# DB
+# =========================================================
 def read_latest(conn):
+    t0 = time.time()
     cur = conn.cursor()
-    cur.execute("""
-        SELECT *
-        FROM readings
-        ORDER BY ts DESC
-        LIMIT 1
-    """)
-    return cur.fetchone()
+    cur.execute("SELECT * FROM readings ORDER BY ts DESC LIMIT 1")
+    row = cur.fetchone()
+    exporter_db_time.set(time.time() - t0)
+    return row
 
-def safe_set(gauge, labels, value):
-    try:
-        if value is None:
-            return
-        gauge.labels(*labels).set(float(value))
-    except:
-        pass
+# =========================================================
+# Helpers (NO REMOVE / NO RESTORE ANYMORE)
+# =========================================================
+def set_or_nan(gauge, labels, value):
+    if value is None:
+        gauge.labels(*labels).set(float("nan"))
+    else:
+        gauge.labels(*labels).set(value)
 
 # =========================================================
 # MAIN
 # =========================================================
-
 def main():
     start_http_server(PORT)
-    print(f"Exporter running on :{PORT}")
+    print(f"Exporter running at http://0.0.0.0:{PORT}/metrics")
 
-    conn = sqlite3.connect(DB_FILE, timeout=10, check_same_thread=False)
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
 
-    last_rain = None
+    last_rain_ts = None
+    was_up = {k: None for k in SENSOR_LABELS}
 
     while True:
-        start = time.time()
+        loop_start = time.time()
         exporter_scrapes.inc()
 
         try:
@@ -92,92 +100,83 @@ def main():
             if row:
                 (
                     ts,
-                    temp, press, hum,
-                    sht_temp, sht_hum,
-                    als_press,
-                    wind_s, wind_g, wind_d,
-                    rain,
-                    pm1_v, pm25_v, pm4_v, pm10_v,
-                    nc05_v, nc1_v, nc25_v, nc4_v, nc10_v,
-                    typ_size,
-                    bme_up, sht_up, als_up, wind_up, rain_up, sps_up
+                    bme_t, bme_p, bme_h,
+                    sht_t, sht_h,
+                    als_v,
+                    wind_s, gust_s, dir_s,
+                    rain_mm,
+                    pm1, pm2_5, pm4, pm10,
+                    nc0_5, nc1, nc2_5, nc4, nc10, typ_size,
+                    bme_up, sht_up, als_up, wind_up, rain_up, sps_up,
                 ) = row
 
-                # -------------------------
-                # BME280
-                # -------------------------
-                safe_set(temp_c, ["bme280"], temp)
-                safe_set(humidity, ["bme280"], hum)
-                safe_set(pressure, ["bme280"], press)
+                labels_map = SENSOR_LABELS
 
-                sensor_up.labels("bme280").set(bme_up or 0)
+                # ----------------------------
+                # Sensors (NO remove/restore)
+                # ----------------------------
+                set_or_nan(temp_c, labels_map["bme280"], bme_t)
+                set_or_nan(humidity, labels_map["bme280"], bme_h)
+                set_or_nan(pressure, labels_map["bme280"], bme_p)
 
-                # -------------------------
-                # SHT30
-                # -------------------------
-                safe_set(sht_temp_c, ["sht30"], sht_temp)
-                safe_set(sht_hum, ["sht30"], sht_hum)
+                set_or_nan(temp_c, labels_map["sht30"], sht_t)
+                set_or_nan(humidity, labels_map["sht30"], sht_h)
 
-                sensor_up.labels("sht30").set(sht_up or 0)
+                set_or_nan(voltage, labels_map["alsmpm2f"], als_v)
 
-                # -------------------------
-                # ALS / voltage
-                # -------------------------
-                safe_set(voltage, ["als"], als_press)
-                sensor_up.labels("als").set(als_up or 0)
+                set_or_nan(wind_speed, labels_map["anemometer"], wind_s)
+                set_or_nan(wind_gust, labels_map["anemometer"], gust_s)
 
-                # -------------------------
-                # Wind
-                # -------------------------
-                safe_set(wind_speed, ["wind"], wind_s)
-                safe_set(wind_gust, ["wind"], wind_g)
-                safe_set(wind_dir, ["wind"], wind_d)
+                set_or_nan(wind_dir, labels_map["windvane"], dir_s)
 
-                sensor_up.labels("wind").set(wind_up or 0)
+                # SPS30
+                for size, val in zip(SPS30_PM_SIZES, (pm1, pm2_5, pm4, pm10)):
+                    pm.labels(*labels_map["sps30"], size).set(val)
 
-                # -------------------------
-                # Rain (FIXED interval logic)
-                # -------------------------
-                if rain is not None:
-                    if last_rain is None:
-                        delta = 0.0
-                    else:
-                        delta = rain - last_rain
-                        if delta < 0:
-                            delta = 0.0
+                for size, val in zip(SPS30_NC_SIZES, (nc0_5, nc1, nc2_5, nc4, nc10)):
+                    nc.labels(*labels_map["sps30"], size).set(val)
 
-                    last_rain = rain
+                particle_size.labels(*labels_map["sps30"]).set(typ_size)
 
-                    rain_interval.set(delta)
-                    if delta > 0:
-                        rain_total.inc(delta)
+                # ----------------------------
+                # Sensor UP flags
+                # ----------------------------
+                up_flags = {
+                    "bme280": bme_up,
+                    "sht30": sht_up,
+                    "alsmpm2f": als_up,
+                    "anemometer": wind_up,
+                    "windvane": wind_up,
+                    "sps30": sps_up,
+                    "tippingbucket": rain_up,
+                }
 
-                # -------------------------
-                # PM sensors
-                # -------------------------
-                safe_set(pm1,  ["sps30"], pm1_v)
-                safe_set(pm25, ["sps30"], pm25_v)
-                safe_set(pm4,  ["sps30"], pm4_v)
-                safe_set(pm10, ["sps30"], pm10_v)
+                for sensor, is_up in up_flags.items():
+                    sensor_up.labels(*SENSOR_LABELS[sensor]).set(is_up or 0)
 
-                safe_set(nc05, ["sps30"], nc05_v)
-                safe_set(nc1,  ["sps30"], nc1_v)
-                safe_set(nc25, ["sps30"], nc25_v)
-                safe_set(nc4,  ["sps30"], nc4_v)
-                safe_set(nc10, ["sps30"], nc10_v)
+                # ----------------------------
+                # RAIN (FIXED: interval tipping)
+                # ----------------------------
+                L = SENSOR_LABELS["tippingbucket"]
 
-                safe_set(particle_size, ["sps30"], typ_size)
+                if rain_mm and rain_mm > 0:
+                    now = time.time()
 
-                sensor_up.labels("sps30").set(sps_up or 0)
+                    # debounce logic: only count if separated by interval
+                    if last_rain_ts is None or (now - last_rain_ts) >= 5:
+                        rain_tip.labels(*L).inc()
+                        last_rain_ts = now
 
                 exporter_up.set(1)
 
         except Exception:
             exporter_errors.inc()
             exporter_up.set(0)
-            traceback.print_exc()
+            with open("exporter_errors.log", "a") as f:
+                f.write(traceback.format_exc() + "\n")
 
-        time.sleep(max(0, POLL_INTERVAL - (time.time() - start)))
+        exporter_last_scrape.set(time.time() - loop_start)
+        time.sleep(max(0.0, POLL_INTERVAL - (time.time() - loop_start)))
 
 
 if __name__ == "__main__":
