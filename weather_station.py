@@ -417,8 +417,18 @@ def main():
         log_error(e)
 
     # --- DB ---
-    conn = sqlite3.connect(DB_FILE)
-    cur  = conn.cursor()
+    conn = sqlite3.connect(
+    DB_FILE,
+    timeout=20,
+    isolation_level=None  # autocommit mode
+    )
+    cur = conn.cursor()
+
+    # WAL mode prevents reader/writer blocking (critical)
+    cur.execute("PRAGMA journal_mode=WAL;")
+    cur.execute("PRAGMA synchronous=NORMAL;")
+    cur.execute("PRAGMA busy_timeout=20000;")
+
     cur.execute(SCHEMA)
     conn.commit()
 
@@ -473,17 +483,20 @@ def main():
                     sps = None   # force re-init next cycle
 
             # ---- Write to DB ----
-            cur.execute(INSERT_SQL, (
-                time.strftime("%F %T"),
-                t, p, h,
-                sht_t, sht_h,
-                als_p,
-                wind_s, gust_s, wind_dir,
-                rain_mm,
-                *vals,
-                bme_up, sht_up, als_up, wind_up, rain_up, sps_up,
-            ))
-            conn.commit()
+            try:
+                cur.execute(INSERT_SQL, (
+                    time.strftime("%F %T"),
+                    t, p, h,
+                    sht_t, sht_h,
+                    als_p,
+                    wind_s, gust_s, wind_dir,
+                    rain_mm,
+                    *vals,
+                    bme_up, sht_up, als_up, wind_up, rain_up, sps_up,
+                ))
+                conn.commit()
+            except Exception as e:
+                log_error(f"DB WRITE FAILED: {e}")
 
             print(
                 f"BME={t:.2f}C"        if t        is not None else "BME=--",
