@@ -78,7 +78,7 @@ def main():
     print(f"Exporter running on :{PORT}")
 
     conn = sqlite3.connect(DB_FILE, timeout=20, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA journal_mode=DELETE;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=20000;")
 
