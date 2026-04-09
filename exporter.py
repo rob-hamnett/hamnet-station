@@ -64,7 +64,12 @@ STALE_THRESHOLD = 2 * POLL_INTERVAL
 def read_latest(conn):
     t0 = time.time()
     cur = conn.cursor()
-    cur.execute("SELECT * FROM readings ORDER BY ts DESC LIMIT 1")
+    cur.execute("""
+        SELECT *
+        FROM readings
+        ORDER BY ts DESC, rowid DESC
+        LIMIT 1
+    """)
     row = cur.fetchone()
     exporter_db_time.set(time.time() - t0)
     return row
@@ -181,4 +186,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
