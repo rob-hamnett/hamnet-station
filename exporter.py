@@ -6,7 +6,7 @@ import os
 import traceback
 
 DB_FILE = os.path.join(os.path.dirname(__file__), "weather.db")
-PORT = 9090
+PORT = 800
 POLL_INTERVAL = 5
 
 # =========================================================
