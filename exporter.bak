@@ -3,89 +3,184 @@ from prometheus_client import start_http_server, Gauge, Counter
 import sqlite3
 import time
 import traceback
-import os
 
-DB_FILE = os.path.join(os.path.dirname(__file__), "weather.db")
-PORT = 8000
+DB_FILE      = "weather.db"
+PORT         = 8000
 POLL_INTERVAL = 5
 
 LABELS = ["sensor", "mfg", "addr", "location"]
 
 # =========================================================
-# Metrics (UNCHANGED NAMES)
+# Sensor metrics
 # =========================================================
-temp_c        = Gauge("temp_c",             "Temperature Celsius", LABELS)
-humidity      = Gauge("humidity_percent",  "Relative humidity %", LABELS)
-pressure      = Gauge("pressure_hpa",      "Pressure hPa",        LABELS)
-voltage       = Gauge("voltage_v",         "Analog voltage",      LABELS)
+temp_c        = Gauge("temp_c",             "Temperature Celsius",           LABELS)
+humidity      = Gauge("humidity_percent",   "Relative humidity %",           LABELS)
+pressure      = Gauge("pressure_hpa",       "Pressure hPa",                  LABELS)
+voltage       = Gauge("voltage_v",          "Analog voltage",                LABELS)
 
-wind_speed    = Gauge("wind_kmh",          "Wind speed km/h",     LABELS)
-wind_gust     = Gauge("wind_gust_kmh",     "Wind gust km/h",      LABELS)
-wind_dir      = Gauge("wind_dir_deg",      "Wind direction deg",  LABELS)
+wind_speed    = Gauge("wind_kmh",           "Wind speed km/h",               LABELS)
+wind_gust     = Gauge("wind_gust_kmh",      "Wind gust km/h",                LABELS)
+wind_dir      = Gauge("wind_dir_deg",       "Wind direction degrees",        LABELS)
 
-# ✅ SAME NAME, but now backed by Counter logic
-rain_total    = Counter("rain_mm_total", "Total rainfall mm")
+# NOTE: Using Gauge for rain — Counter resets on restart and loses history.
+# This reflects cumulative rain recorded in the DB since the exporter started.
+rain_total    = Gauge("rain_mm_total",      "Cumulative rainfall mm (DB)",   LABELS)
 
-# ➕ NEW (interval-based rain)
-rain_interval = Gauge("rain_mm_interval", "Rainfall per scrape mm")
+pm            = Gauge("pm_ug_m3",           "Mass concentration µg/m³",      LABELS + ["size"])
+nc            = Gauge("nc_count",           "Number concentration",          LABELS + ["size"])
+particle_size = Gauge("particle_size_um",   "Typical particle size µm",      LABELS)
 
-pm            = Gauge("pm_ug_m3", "PM µg/m³", LABELS + ["size"])
-nc            = Gauge("nc_count", "Particle count", LABELS + ["size"])
-particle_size = Gauge("particle_size_um", "Particle size µm", LABELS)
-
-sensor_up     = Gauge("sensor_up", "Sensor health", LABELS)
-
-# Exporter
-exporter_up          = Gauge("exporter_up", "Exporter health")
-exporter_last_scrape = Gauge("exporter_last_scrape_seconds", "Scrape duration")
-exporter_scrapes     = Counter("exporter_scrapes_total", "Scrapes")
-exporter_errors      = Counter("exporter_errors_total", "Errors")
+sensor_up     = Gauge("sensor_up",          "Sensor health (1=ok, 0=down)",  LABELS)
 
 # =========================================================
-# Labels
+# Exporter self-metrics
+# =========================================================
+exporter_up          = Gauge("exporter_up",                  "Exporter health")
+exporter_last_scrape = Gauge("exporter_last_scrape_seconds", "Last scrape duration")
+exporter_scrapes     = Counter("exporter_scrapes_total",     "Total scrapes")
+exporter_errors      = Counter("exporter_errors_total",      "Exporter errors")
+exporter_db_time     = Gauge("exporter_db_read_seconds",     "SQLite read time")
+
+# =========================================================
+# Static label tuples — single source of truth
 # =========================================================
 SENSOR_LABELS = {
-    "bme280":        ("bme280","waveshare","x77","enclosure"),
-    "sht30":         ("sht30","sensirion","x44","ambient"),
-    "alsmpm2f":      ("alsmpm2f","als","a1","enclosure"),
-    "anemometer":    ("anemometer","argent","5","boom"),
-    "windvane":      ("windvane","argent","a2","boom"),
-    "sps30":         ("sps30","sensirion","x69","sensor"),
-    "tippingbucket": ("tippingbucket","argent","6","boom"),
+    "bme280":        ("bme280",        "waveshare", "x77", "enclosure"),
+    "sht30":         ("sht30",         "sensirion", "x44", "ambient"),
+    "alsmpm2f":      ("alsmpm2f",      "als",       "a1",  "enclosure"),
+    "anemometer":    ("anemometer",    "argent",    "5",   "boom"),
+    "windvane":      ("windvane",      "argent",    "a2",  "boom"),
+    "sps30":         ("sps30",         "sensirion", "x69", "sensor-housing"),
+    "tippingbucket": ("tippingbucket", "argent",    "6",   "boom"),
 }
 
-# =========================================================
-# Helpers
-# =========================================================
-def safe_set(g, labels, val):
-    try:
-        if val is None:
-            g.labels(*labels).set(float('nan'))
-        else:
-            g.labels(*labels).set(float(val))
-    except:
-        pass
+SPS30_PM_SIZES = ("1.0", "2.5", "4.0", "10")
+SPS30_NC_SIZES = ("0.5", "1",   "2.5", "4",  "10")
 
+STALE_THRESHOLD = 2 * POLL_INTERVAL   # seconds
+
+
+# =========================================================
+# Remove / restore helpers
+# =========================================================
+def remove_sensor_series(sensor):
+    """
+    Remove all data metric label combinations for a sensor from the registry.
+    This causes prometheus_client to stop emitting those series, so Prometheus
+    inserts a staleness marker and graphs show a gap instead of a flat line.
+    sensor_up is intentionally kept so alerting on 0 still works.
+    """
+    L = SENSOR_LABELS[sensor]
+
+    if sensor == "bme280":
+        try: temp_c.remove(*L)
+        except KeyError: pass
+        try: humidity.remove(*L)
+        except KeyError: pass
+        try: pressure.remove(*L)
+        except KeyError: pass
+
+    elif sensor == "sht30":
+        try: temp_c.remove(*L)
+        except KeyError: pass
+        try: humidity.remove(*L)
+        except KeyError: pass
+
+    elif sensor == "alsmpm2f":
+        try: voltage.remove(*L)
+        except KeyError: pass
+
+    elif sensor == "anemometer":
+        try: wind_speed.remove(*L)
+        except KeyError: pass
+        try: wind_gust.remove(*L)
+        except KeyError: pass
+
+    elif sensor == "windvane":
+        try: wind_dir.remove(*L)
+        except KeyError: pass
+
+    elif sensor == "sps30":
+        for s in SPS30_PM_SIZES:
+            try: pm.remove(*L, s)
+            except KeyError: pass
+        for s in SPS30_NC_SIZES:
+            try: nc.remove(*L, s)
+            except KeyError: pass
+        try: particle_size.remove(*L)
+        except KeyError: pass
+
+    # tippingbucket — rain_total is an accumulator, leave it in place
+    # sensor_up stays for all sensors — keep the 0 visible for alerting
+    sensor_up.labels(*L).set(0)
+
+
+def restore_sensor_series(sensor, bme_t, bme_p, bme_h,
+                           sht_t, sht_h, als_v,
+                           wind_s, gust_s, dir_s,
+                           pm1, pm2_5, pm4, pm10,
+                           nc0_5, nc1, nc2_5, nc4, nc10, typ_size):
+    """Re-register and set all data metrics for a sensor after it comes back up."""
+    L = SENSOR_LABELS[sensor]
+
+    if sensor == "bme280":
+        temp_c.labels(*L).set(bme_t)
+        humidity.labels(*L).set(bme_h)
+        pressure.labels(*L).set(bme_p)
+
+    elif sensor == "sht30":
+        temp_c.labels(*L).set(sht_t)
+        humidity.labels(*L).set(sht_h)
+
+    elif sensor == "alsmpm2f":
+        voltage.labels(*L).set(als_v)
+
+    elif sensor == "anemometer":
+        wind_speed.labels(*L).set(wind_s)
+        wind_gust.labels(*L).set(gust_s)
+
+    elif sensor == "windvane":
+        wind_dir.labels(*L).set(dir_s)
+
+    elif sensor == "sps30":
+        for size, val in zip(SPS30_PM_SIZES, (pm1, pm2_5, pm4, pm10)):
+            pm.labels(*L, size).set(val)
+        for size, val in zip(SPS30_NC_SIZES, (nc0_5, nc1, nc2_5, nc4, nc10)):
+            nc.labels(*L, size).set(val)
+        particle_size.labels(*L).set(typ_size)
+
+    sensor_up.labels(*L).set(1)
+
+
+# =========================================================
+# DB
+# =========================================================
 def read_latest(conn):
+    t0  = time.time()
     cur = conn.cursor()
     cur.execute("SELECT * FROM readings ORDER BY ts DESC LIMIT 1")
-    return cur.fetchone()
+    row = cur.fetchone()
+    exporter_db_time.set(time.time() - t0)
+    return row
+
 
 # =========================================================
 # Main
 # =========================================================
 def main():
     start_http_server(PORT)
-    print(f"Exporter running on :{PORT}")
+    print(f"Exporter running at http://0.0.0.0:{PORT}/metrics")
 
-    conn = sqlite3.connect(DB_FILE, timeout=20, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=DELETE;")   # ✅ no WAL
-    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
 
-    last_rain = None
+    # Track up/down state per sensor so we only call remove() on the
+    # down transition, not every cycle (None = unknown, first run)
+    was_up = {k: None for k in SENSOR_LABELS}
+
+    rain_accum = 0.0
 
     while True:
-        start = time.time()
+        loop_start = time.time()
         exporter_scrapes.inc()
 
         try:
@@ -104,70 +199,69 @@ def main():
                     bme_up, sht_up, als_up, wind_up, rain_up, sps_up,
                 ) = row
 
-                # -------------------------
-                # Sensor flags
-                # -------------------------
-                flags = {
-                    "bme280": bme_up,
-                    "sht30": sht_up,
-                    "alsmpm2f": als_up,
-                    "anemometer": wind_up,
-                    "windvane": wind_up,
-                    "sps30": sps_up,
+                # wind_up covers both anemometer and windvane
+                up_flags = {
+                    "bme280":        bme_up,
+                    "sht30":         sht_up,
+                    "alsmpm2f":      als_up,
+                    "anemometer":    wind_up,
+                    "windvane":      wind_up,
+                    "sps30":         sps_up,
                     "tippingbucket": rain_up,
                 }
 
-                for s, up in flags.items():
-                    sensor_up.labels(*SENSOR_LABELS[s]).set(1 if up else 0)
+                # Shared restore args — every sensor picks what it needs
+                restore_args = (
+                    bme_t, bme_p, bme_h,
+                    sht_t, sht_h, als_v,
+                    wind_s, gust_s, dir_s,
+                    pm1, pm2_5, pm4, pm10,
+                    nc0_5, nc1, nc2_5, nc4, nc10, typ_size,
+                )
 
-                # -------------------------
-                # Values (no remove → no leak)
-                # -------------------------
-                safe_set(temp_c, SENSOR_LABELS["bme280"], bme_t if bme_up else None)
-                safe_set(humidity, SENSOR_LABELS["bme280"], bme_h if bme_up else None)
-                safe_set(pressure, SENSOR_LABELS["bme280"], bme_p if bme_up else None)
+                for sensor, is_up in up_flags.items():
+                    if sensor == "tippingbucket":
+                        # Rain is an accumulator — never remove, just track up flag
+                        sensor_up.labels(*SENSOR_LABELS[sensor]).set(rain_up)
+                        was_up[sensor] = bool(rain_up)
+                        continue
 
-                safe_set(temp_c, SENSOR_LABELS["sht30"], sht_t if sht_up else None)
-                safe_set(humidity, SENSOR_LABELS["sht30"], sht_h if sht_up else None)
-
-                safe_set(voltage, SENSOR_LABELS["alsmpm2f"], als_v if als_up else None)
-
-                safe_set(wind_speed, SENSOR_LABELS["anemometer"], wind_s if wind_up else None)
-                safe_set(wind_gust, SENSOR_LABELS["anemometer"], gust_s if wind_up else None)
-                safe_set(wind_dir, SENSOR_LABELS["windvane"], dir_s if wind_up else None)
-
-                # -------------------------
-                # 🌧️ Rain (FIXED)
-                # -------------------------
-                if rain_up and rain_mm is not None:
-                    curr = float(rain_mm)
-
-                    if last_rain is None:
-                        delta = 0.0
+                    if is_up:
+                        # Always refresh values; restore() re-registers if removed
+                        restore_sensor_series(sensor, *restore_args)
+                        was_up[sensor] = True
                     else:
-                        delta = curr - last_rain
-                        if delta < 0:
-                            delta = 0.0
+                        # Only call remove() on the transition to avoid churn
+                        if was_up[sensor] is not False:
+                            remove_sensor_series(sensor)
+                        was_up[sensor] = False
 
-                    last_rain = curr
+                # Rain accumulator
+                L = SENSOR_LABELS["tippingbucket"]
+                if rain_mm is not None and rain_mm > 0:
+                    rain_accum += rain_mm
+                rain_total.labels(*L).set(rain_accum)
 
-                    rain_interval.set(delta)
-
-                    if delta > 0:
-                        rain_total.inc(delta)
-
-                else:
-                    rain_interval.set(float('nan'))
+                # Stale check — if DB itself stops updating (Pi crashed, disk full…)
+                ts_epoch = time.mktime(time.strptime(ts, "%Y-%m-%d %H:%M:%S"))
+                if time.time() - ts_epoch > STALE_THRESHOLD:
+                    for sensor in SENSOR_LABELS:
+                        if sensor == "tippingbucket":
+                            continue
+                        if was_up.get(sensor) is not False:
+                            remove_sensor_series(sensor)
+                            was_up[sensor] = False
 
             exporter_up.set(1)
 
         except Exception:
             exporter_errors.inc()
             exporter_up.set(0)
-            traceback.print_exc()
+            with open("exporter_errors.log", "a") as f:
+                f.write(f"{time.strftime('%F %T')}\n{traceback.format_exc()}\n")
 
-        exporter_last_scrape.set(time.time() - start)
-        time.sleep(max(0, POLL_INTERVAL - (time.time() - start)))
+        exporter_last_scrape.set(time.time() - loop_start)
+        time.sleep(max(0.0, POLL_INTERVAL - (time.time() - loop_start)))
 
 
 if __name__ == "__main__":

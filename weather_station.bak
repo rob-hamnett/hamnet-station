@@ -322,25 +322,20 @@ def init_sps():
 def read_sps(sps, timeout=SPS30_DATA_READY_TIMEOUT):
     """
     Poll data-ready flag with a wall-clock timeout, then read measurements.
-    Uses named attribute access to avoid positional-unpacking surprises.
+    Returns 10-tuple: pm1, pm2.5, pm4, pm10, nc0.5, nc1, nc2.5, nc4, nc10, typ_size
+    read_measurement_values_uint16() returns a plain positional tuple on this
+    library version — verified by inspection.
     """
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
             if sps.read_data_ready_flag():
                 m = sps.read_measurement_values_uint16()
-                return (
-                    m.mass_concentration_pm1p0,
-                    m.mass_concentration_pm2p5,
-                    m.mass_concentration_pm4p0,
-                    m.mass_concentration_pm10p0,
-                    m.number_concentration_pm0p5,
-                    m.number_concentration_pm1p0,
-                    m.number_concentration_pm2p5,
-                    m.number_concentration_pm4p0,
-                    m.number_concentration_pm10p0,
-                    m.typical_particle_size,
-                )
+                # m is a plain tuple:
+                # (pm1, pm2.5, pm4, pm10, nc0.5, nc1, nc2.5, nc4, nc10, typ_size)
+                if len(m) != 10:
+                    raise RuntimeError(f"SPS30 unexpected tuple length {len(m)}: {m}")
+                return tuple(m)
         except OSError as e:
             raise RuntimeError(f"SPS30 OSError during poll: {e}") from e
         time.sleep(0.1)

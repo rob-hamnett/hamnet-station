@@ -4,3 +4,4 @@ weather.db
 weather_errors.csv
 weather.db-wal
 weather.db-shm
+.*bak
