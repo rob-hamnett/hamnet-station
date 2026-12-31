@@ -93,7 +93,7 @@ wedged bus after an `ETIMEDOUT` by running `i2cdetect` against it (needs
 On a fresh Raspberry Pi OS Lite card:
 
 ```bash
-git clone https://github.com/rob-hamnett/hamnet ~/hamnet
+git clone https://github.com/rob-hamnett/hamnet-station ~/hamnet
 cd ~/hamnet
 ./setup.sh                      # run as your user, NOT with sudo
 ```
