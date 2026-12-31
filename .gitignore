@@ -1,7 +1,13 @@
-/__pycache__
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# runtime data (never commit)
 weather.db
-/vmagent-remotewrite-data
-weather_errors.csv
 weather.db-wal
 weather.db-shm
-.*bak
+weather.db*
+*.log
+weather_errors.csv
+/vmagent-remotewrite-data/
