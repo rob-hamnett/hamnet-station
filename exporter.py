@@ -83,6 +83,14 @@ def set_or_nan(gauge, labels, value):
     else:
         gauge.labels(*labels).set(value)
 
+def or_nan(value):
+    # Gauge.set(None) raises TypeError; NULLs must not abort the update loop.
+    return float("nan") if value is None else value
+
+def log_error():
+    with open("exporter_errors.log", "a") as f:
+        f.write(traceback.format_exc() + "\n")
+
 # =========================================================
 # MAIN
 # =========================================================
@@ -99,9 +107,18 @@ def main():
         loop_start = time.time()
         exporter_scrapes.inc()
 
+        # A failed DB read is the only condition that marks the exporter down.
         try:
             row = read_latest(conn)
+        except Exception:
+            exporter_errors.inc()
+            exporter_up.set(0)
+            log_error()
+            exporter_last_scrape.set(time.time() - loop_start)
+            time.sleep(max(0.0, POLL_INTERVAL - (time.time() - loop_start)))
+            continue
 
+        try:
             if row:
                 (
                     ts,
@@ -134,14 +151,14 @@ def main():
 
                 set_or_nan(wind_dir, labels_map["windvane"], dir_s)
 
-                # SPS30
+                # SPS30 (NULL-safe: a dead SPS30 row must not abort the loop)
                 for size, val in zip(SPS30_PM_SIZES, (pm1, pm2_5, pm4, pm10)):
-                    pm.labels(*labels_map["sps30"], size).set(val)
+                    pm.labels(*labels_map["sps30"], size).set(or_nan(val))
 
                 for size, val in zip(SPS30_NC_SIZES, (nc0_5, nc1, nc2_5, nc4, nc10)):
-                    nc.labels(*labels_map["sps30"], size).set(val)
+                    nc.labels(*labels_map["sps30"], size).set(or_nan(val))
 
-                particle_size.labels(*labels_map["sps30"]).set(typ_size)
+                particle_size.labels(*labels_map["sps30"]).set(or_nan(typ_size))
 
                 # ----------------------------
                 # Sensor UP flags
@@ -172,13 +189,14 @@ def main():
                         rain_tip.labels(*L).inc()
                         last_rain_ts = now
 
-                exporter_up.set(1)
-
         except Exception:
+            # Applying metrics failed (bad row content), but the exporter and
+            # its DB access are healthy: count the error, stay up, and keep
+            # updating every other metric on the next loop.
             exporter_errors.inc()
-            exporter_up.set(0)
-            with open("exporter_errors.log", "a") as f:
-                f.write(traceback.format_exc() + "\n")
+            log_error()
+
+        exporter_up.set(1)
 
         exporter_last_scrape.set(time.time() - loop_start)
         time.sleep(max(0.0, POLL_INTERVAL - (time.time() - loop_start)))
