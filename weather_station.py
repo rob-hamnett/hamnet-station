@@ -232,6 +232,11 @@ class Anemometer:
         self.wind_count += 1
 
     def read(self, interval_s):
+        # interval_s MUST be the real elapsed time since the previous read.
+        # The main loop is longer than INTERVAL (the SPS30 blocking read can
+        # add up to ~3 s), so dividing by a constant inflated speed ~40-60%.
+        if interval_s <= 0:
+            interval_s = 1e-6
         freq            = self.wind_count / interval_s
         speed           = freq * self.kmh_per_hz
         self.wind_count = 0
@@ -433,6 +438,9 @@ def main():
     conn.commit()
 
     # -------------------------------------------------------
+    # Real-time reference for wind speed: wind_count accumulates since the
+    # LAST wind read, not since loop_start, so track that moment separately.
+    last_wind_ts = time.time()
     while True:
         loop_start = time.time()
         try:
@@ -459,7 +467,12 @@ def main():
             als_up   = 1 if als_p    is not None else 0
 
             # ---- Anemometer + rain (GPIO counters — always present) ----
-            wind_s, gust_s = safe_read(lambda: wr.read(INTERVAL), 2)
+            # Use elapsed time since the previous wind read as the interval so
+            # the pulse-frequency denominator matches how long the counter ran.
+            now_wind     = time.time()
+            wind_interval = now_wind - last_wind_ts
+            last_wind_ts   = now_wind
+            wind_s, gust_s = safe_read(lambda: wr.read(wind_interval), 2)
             rain_mm        = safe_read(tb.read, 1)[0]
             wind_up = 1 if wind_s  is not None else 0
             rain_up = 1 if rain_mm is not None else 0
