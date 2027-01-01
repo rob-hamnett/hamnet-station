@@ -1,4 +1,4 @@
-# HAMNet (HAwaii Meterological NETwork)
+# HAMNet (HAwaii Meterological NETwork) - Node Deployment
 
 Backyard weather station on a Raspberry Pi Zero 2 W. A Python collector reads a
 rack of environmental sensors, logs everything to SQLite, exposes current
